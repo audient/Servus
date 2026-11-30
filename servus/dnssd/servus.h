@@ -116,7 +116,9 @@ private:
     DNSServiceRef _out; //!< used for announce()
     DNSServiceRef _in;  //!< used to browse()
     int32_t _result;
+    static constexpr int32_t RESOLVE_TIMEOUT = 500; //!< ms
     bool _resolved = false; //!< the resolve in progress was answered
+    DNSServiceErrorType _resolveError = kDNSServiceErr_NoError; //!< ...or failed
     std::string _browsedName;
     InstanceInterfaces _browsedInterfaces; //!< where each instance is seen
 
@@ -278,36 +280,78 @@ private:
             // add on an interface where the old one hasn't been removed yet,
             // and its port and TXT record are the new ones.
             _browsedInterfaces.add(name, interfaceIdx);
-            _browsedName = name;
 
-            DNSServiceRef service = 0;
-            const DNSServiceErrorType resolve =
-                DNSServiceResolve(&service, 0, interfaceIdx, name, type, domain,
-                                  (DNSServiceResolveReply)resolveCBS_, this);
-            if (resolve != kDNSServiceErr_NoError)
-                WARN << "DNSServiceResolve error: " << resolve << std::endl;
-
-            if (service)
+            // No answer on this interface: ask on any before leaving the
+            // instance unreported, or with a restarted service's old port.
+            if (!_resolve(name, type, domain, interfaceIdx) &&
+                interfaceIdx != kDNSServiceInterfaceIndexAny)
             {
-                _resolved = false;
-                _handleEvents(service, 500);
-                DNSServiceRefDeallocate(service);
-
-                if (!_resolved)
-                    WARN << "Resolving " << name << " on interface "
-                         << interfaceIdx << " got no answer" << std::endl;
+                _resolve(name, type, domain, kDNSServiceInterfaceIndexAny);
             }
         }
         else // dns_sd.h: callback with the Add flag NOT set indicates a Remove
         {
-            // Gone from this interface; only gone once it's gone from all
+            if (!_browsedInterfaces.contains(name))
+                return; // already reported gone
+
+            // Gone from this interface; only gone once it's gone from all.
             if (!_browsedInterfaces.remove(name, interfaceIdx))
-                return;
+            {
+                // Still seen on another interface, so check it still answers:
+                // an interface whose remove never comes (an adapter back with
+                // a new index) would otherwise keep a server that has gone
+                // listed for good. An answer refreshes its values, which may
+                // be a restarted service's.
+                if (_resolve(name, type, domain, kDNSServiceInterfaceIndexAny))
+                    return;
+
+                _browsedInterfaces.forget(name);
+            }
 
             _instanceMap.erase(name);
             for (Listener* listener : _listeners)
                 listener->instanceRemoved(name);
         }
+    }
+
+    /**
+     * Resolves an instance on an interface (kDNSServiceInterfaceIndexAny for
+     * any), and on an answer stores its values and tells the listeners.
+     * @return true if it answered.
+     */
+    bool _resolve(const char* name, const char* type, const char* domain,
+                  const uint32_t interfaceIdx)
+    {
+        _browsedName = name;
+        _resolved = false;
+        _resolveError = kDNSServiceErr_NoError;
+
+        DNSServiceRef service = 0;
+        const DNSServiceErrorType error =
+            DNSServiceResolve(&service, 0, interfaceIdx, name, type, domain,
+                              (DNSServiceResolveReply)resolveCBS_, this);
+
+        if (error != kDNSServiceErr_NoError || !service)
+        {
+            WARN << "DNSServiceResolve error " << error << " for " << name
+                 << " on interface " << interfaceIdx << std::endl;
+            if (service)
+                DNSServiceRefDeallocate(service);
+            return false;
+        }
+
+        _handleEvents(service, RESOLVE_TIMEOUT);
+        DNSServiceRefDeallocate(service);
+
+        if (_resolveError != kDNSServiceErr_NoError)
+            WARN << "Resolving " << name << " on interface " << interfaceIdx
+                 << " failed with error " << _resolveError << std::endl;
+        else if (!_resolved)
+            WARN << "Resolving " << name << " on interface " << interfaceIdx
+                 << " got no answer within " << RESOLVE_TIMEOUT << " ms"
+                 << std::endl;
+
+        return _resolved;
     }
 
     static void DNSSD_API resolveCBS_(DNSServiceRef, DNSServiceFlags,
@@ -319,13 +363,19 @@ private:
     {
         if (error == kDNSServiceErr_NoError)
             servus->resolveCB_(host, txtLen, txt, port);
+        else
+            servus->_resolveError = error;
         servus->_result = error;
     }
 
     void resolveCB_(const char* host, uint16_t txtLen, const unsigned char* txt, uint16_t port)
     {
         _resolved = true;
+
+        // Replaced, not merged: the instance may now be a restarted service
+        // whose record no longer has keys the old one had.
         ValueMap& values = _instanceMap[_browsedName];
+        values.clear();
         values["servus_host"] = host;
         values["servus_port"] =  std::to_string(static_cast<int>(ntohs(port)));
 

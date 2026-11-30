@@ -66,6 +66,9 @@ public:
         return true;
     }
 
+    /** Forgets the instance on every interface: it's gone wherever it was. */
+    void forget(const std::string& instance) { _interfaces.erase(instance); }
+
     bool contains(const std::string& instance) const
     {
         return _interfaces.count(instance) != 0;
