@@ -275,16 +275,20 @@ private:
 
         if (flags & kDNSServiceFlagsAdd)
         {
-            // Resolved and reported on every interface's add, not only the
-            // first: a service restarted under the same name is seen as an
-            // add on an interface where the old one hasn't been removed yet,
-            // and its port and TXT record are the new ones.
+            // Resolved on every interface's add, not only the first: a
+            // service restarted under the same name is seen as an add on an
+            // interface where the old one hasn't been removed yet, and its
+            // port and TXT record are the new ones. Listeners hear of it only
+            // when it's new or its values changed.
             _browsedInterfaces.add(name, interfaceIdx);
 
             // No answer on this interface: ask on any before leaving the
-            // instance unreported, or with a restarted service's old port.
-            if (!_resolve(name, type, domain, interfaceIdx) &&
-                interfaceIdx != kDNSServiceInterfaceIndexAny)
+            // instance unreported. One already resolved elsewhere doesn't
+            // need it, and each unanswered resolve blocks the browse.
+            if (_resolve(name, type, domain, interfaceIdx) !=
+                    ResolveOutcome::answered &&
+                interfaceIdx != kDNSServiceInterfaceIndexAny &&
+                !_isReported(name))
             {
                 _resolve(name, type, domain, kDNSServiceInterfaceIndexAny);
             }
@@ -292,35 +296,61 @@ private:
         else // dns_sd.h: callback with the Add flag NOT set indicates a Remove
         {
             if (!_browsedInterfaces.contains(name))
-                return; // already reported gone
+                return; // already gone
 
             // Gone from this interface; only gone once it's gone from all.
             if (!_browsedInterfaces.remove(name, interfaceIdx))
             {
+                if (!_isReported(name))
+                    return; // never resolved, so nothing to check or report
+
                 // Still seen on another interface, so check it still answers:
                 // an interface whose remove never comes (an adapter back with
                 // a new index) would otherwise keep a server that has gone
-                // listed for good. An answer refreshes its values, which may
-                // be a restarted service's.
-                if (_resolve(name, type, domain, kDNSServiceInterfaceIndexAny))
+                // listed for good. Only an explicit failure counts as gone:
+                // no answer in time is no proof, and dropping an instance
+                // that's still there loses it, as no further add comes for
+                // it. An answer refreshes its values, which may be a
+                // restarted service's.
+                if (_resolve(name, type, domain,
+                             kDNSServiceInterfaceIndexAny) !=
+                    ResolveOutcome::failed)
+                {
                     return;
+                }
 
                 _browsedInterfaces.forget(name);
             }
 
-            _instanceMap.erase(name);
+            // Listeners only hear an instance removed that they heard added.
+            if (_instanceMap.erase(name) == 0)
+                return;
+
             for (Listener* listener : _listeners)
                 listener->instanceRemoved(name);
         }
     }
 
+    /** Whether listeners have been told the instance was added. */
+    bool _isReported(const std::string& name) const
+    {
+        return _instanceMap.count(name) != 0;
+    }
+
+    enum class ResolveOutcome
+    {
+        answered,
+        failed,   //!< mDNS answered with an error: the instance isn't there
+        noAnswer  //!< no answer in time, or couldn't ask: unknown
+    };
+
     /**
      * Resolves an instance on an interface (kDNSServiceInterfaceIndexAny for
-     * any), and on an answer stores its values and tells the listeners.
-     * @return true if it answered.
+     * any). An answer stores its values, and tells the listeners if the
+     * instance is new or they changed.
      */
-    bool _resolve(const char* name, const char* type, const char* domain,
-                  const uint32_t interfaceIdx)
+    ResolveOutcome _resolve(const char* name, const char* type,
+                            const char* domain, const uint32_t interfaceIdx)
     {
         _browsedName = name;
         _resolved = false;
@@ -337,21 +367,26 @@ private:
                  << " on interface " << interfaceIdx << std::endl;
             if (service)
                 DNSServiceRefDeallocate(service);
-            return false;
+            return ResolveOutcome::noAnswer;
         }
 
         _handleEvents(service, RESOLVE_TIMEOUT);
         DNSServiceRefDeallocate(service);
 
+        if (_resolved)
+            return ResolveOutcome::answered;
+
         if (_resolveError != kDNSServiceErr_NoError)
+        {
             WARN << "Resolving " << name << " on interface " << interfaceIdx
                  << " failed with error " << _resolveError << std::endl;
-        else if (!_resolved)
-            WARN << "Resolving " << name << " on interface " << interfaceIdx
-                 << " got no answer within " << RESOLVE_TIMEOUT << " ms"
-                 << std::endl;
+            return ResolveOutcome::failed;
+        }
 
-        return _resolved;
+        WARN << "Resolving " << name << " on interface " << interfaceIdx
+             << " got no answer within " << RESOLVE_TIMEOUT << " ms"
+             << std::endl;
+        return ResolveOutcome::noAnswer;
     }
 
     static void DNSSD_API resolveCBS_(DNSServiceRef, DNSServiceFlags,
@@ -374,8 +409,7 @@ private:
 
         // Replaced, not merged: the instance may now be a restarted service
         // whose record no longer has keys the old one had.
-        ValueMap& values = _instanceMap[_browsedName];
-        values.clear();
+        ValueMap values;
         values["servus_host"] = host;
         values["servus_port"] =  std::to_string(static_cast<int>(ntohs(port)));
 
@@ -391,6 +425,14 @@ private:
             values[key] = std::string(value, valueLen);
             ++i;
         }
+
+        // Seen again (another interface, or checked on a remove) as it was:
+        // listeners already know it.
+        const auto known = _instanceMap.find(_browsedName);
+        if (known != _instanceMap.end() && known->second == values)
+            return;
+
+        _instanceMap[_browsedName] = std::move(values);
         for (Listener* listener : _listeners)
             listener->instanceAdded(_browsedName);
     }
