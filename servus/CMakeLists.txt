@@ -28,6 +28,7 @@ set(SERVUS_PUBLIC_HEADERS
 
 set(SERVUS_HEADERS
   avahi/servus.h
+  dnssd/instanceInterfaces.h
   dnssd/servus.h
   none/servus.h
   test/servus.h
