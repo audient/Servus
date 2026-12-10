@@ -21,6 +21,7 @@
 
 #include "listener.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <unordered_set>
@@ -177,6 +178,10 @@ protected:
 }
 
 // Impls need detail interface definition above
+// On Windows both windns and dnssd may be built in, and one chosen at run time.
+#ifdef SERVUS_USE_WINDNS
+#include "windns/servus.h"
+#endif
 #ifdef SERVUS_USE_DNSSD
 #include "dnssd/servus.h"
 #elif defined(SERVUS_USE_AVAHI_CLIENT)
@@ -189,13 +194,73 @@ namespace servus
 {
 namespace
 {
+#if defined(SERVUS_USE_WINDNS) && defined(SERVUS_USE_DNSSD)
+bool _isBonjourRunning()
+{
+    // Asked of the service manager, not by connecting to the daemon: a
+    // refused connection to localhost can take Windows seconds to report.
+    const SC_HANDLE manager =
+        OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager)
+        return false;
+
+    bool running = false;
+    if (const SC_HANDLE service =
+            OpenServiceW(manager, L"Bonjour Service", SERVICE_QUERY_STATUS))
+    {
+        SERVICE_STATUS status{};
+        running = QueryServiceStatus(service, &status) &&
+                  status.dwCurrentState == SERVICE_RUNNING;
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+    return running;
+}
+
+/**
+ * Whether to use Bonjour (dnssd) rather than Windows' own DNS-SD (windns):
+ * where Bonjour runs, it takes the unicast replies Windows' own needs (see
+ * windns/servus.h). SERVUS_BACKEND=bonjour or windns in the environment
+ * overrides it, e.g. to compare them. Decided once per process, so every
+ * Servus in it uses the same one.
+ */
+bool _useBonjour()
+{
+    static const bool useBonjour = [] {
+        const char* backend = std::getenv("SERVUS_BACKEND");
+        const std::string forced = backend ? backend : "";
+
+        bool bonjour = false;
+        if (forced == "bonjour")
+            bonjour = true;
+        else if (forced == "windns")
+            bonjour = false;
+        else
+            bonjour = _isBonjourRunning();
+
+        std::cerr << "Servus: using "
+                  << (bonjour ? "Bonjour (dnssd)" : "Windows DNS-SD (windns)")
+                  << (forced.empty() ? "" : ", as SERVUS_BACKEND says")
+                  << std::endl;
+        return bonjour;
+    }();
+    return useBonjour;
+}
+#endif
+
 std::unique_ptr<Servus::Impl> _chooseImplementation(const std::string& name)
 {
     if (name == TEST_DRIVER)
         return std::unique_ptr<Servus::Impl>(new test::Servus);
     try
     {
-#ifdef SERVUS_USE_DNSSD
+#if defined(SERVUS_USE_WINDNS) && defined(SERVUS_USE_DNSSD)
+        if (_useBonjour())
+            return std::unique_ptr<Servus::Impl>(new dnssd::Servus(name));
+        return std::unique_ptr<Servus::Impl>(new windns::Servus(name));
+#elif defined(SERVUS_USE_WINDNS)
+        return std::unique_ptr<Servus::Impl>(new windns::Servus(name));
+#elif defined(SERVUS_USE_DNSSD)
         return std::unique_ptr<Servus::Impl>(new dnssd::Servus(name));
 #elif defined(SERVUS_USE_AVAHI_CLIENT)
         return std::unique_ptr<Servus::Impl>(new avahi::Servus(name));
@@ -222,7 +287,8 @@ Servus::~Servus()
 
 bool Servus::isAvailable()
 {
-#if defined(SERVUS_USE_DNSSD) || defined(SERVUS_USE_AVAHI_CLIENT)
+#if defined(SERVUS_USE_WINDNS) || defined(SERVUS_USE_DNSSD) || \
+    defined(SERVUS_USE_AVAHI_CLIENT)
     return true;
 #endif
     return false;
@@ -292,6 +358,10 @@ std::string Servus::Result::getString() const
     case POLL_ERROR:
         return "Error polling for events";
     default:
+#ifdef SERVUS_USE_WINDNS
+        if (code > 0) // a Win32 error code
+            return windns::detail::errorString(DWORD(code));
+#endif
         if (code > 0)
             return ::strerror(code);
         return servus::Result::getString();

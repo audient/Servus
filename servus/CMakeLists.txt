@@ -32,6 +32,7 @@ set(SERVUS_HEADERS
   dnssd/servus.h
   none/servus.h
   test/servus.h
+  windns/servus.h
   )
 
 set(SERVUS_SOURCES
